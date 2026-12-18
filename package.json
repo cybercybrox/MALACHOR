@@ -4,7 +4,7 @@
   "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "MALACHOR WhatsApp connection engine",
+  "description": "MALACHOR WhatsApp Connection Engine",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
