@@ -1,8 +1,12 @@
+import * as Baileys from '@whiskeysockets/baileys';
 
-import makeWASocket, {
+const makeWASocket =
+  Baileys.default || Baileys.makeWASocket;
+
+const {
   DisconnectReason,
   useMultiFileAuthState
-} from '@whiskeysockets/baileys';
+} = Baileys;
 
 import pino from 'pino';
 import http from 'node:http';
