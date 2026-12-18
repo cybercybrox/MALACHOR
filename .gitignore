@@ -1,0 +1,6 @@
+
+node_modules/
+malachor-auth/
+auth_info/
+.env
+*.log
