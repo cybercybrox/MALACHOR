@@ -1,28 +1,17 @@
 
-import { createRequire } from 'node:module';
+import makeWASocket, {
+    useMultiFileAuthState,
+    DisconnectReason,
+    Browsers
+} from '@whiskeysockets/baileys';
+
+import pino from 'pino';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 
-const require = createRequire(import.meta.url);
-
-const Baileys = require('@whiskeysockets/baileys');
-const pino = require('pino');
-
-const makeWASocket = [
-    Baileys.default,
-    Baileys.makeWASocket,
-    Baileys
-].find(item => typeof item === 'function');
-
-const {
-    useMultiFileAuthState,
-    DisconnectReason,
-    Browsers
-} = Baileys;
-
 // ============================================
-// MALACHOR V3 | CONFIGURATION
+// MALACHOR V4 | CONFIGURATION
 // ============================================
 
 const CONFIG = {
@@ -32,15 +21,18 @@ const CONFIG = {
         process.env.WHATSAPP_NUMBER || ''
     ).replace(/\D/g, ''),
 
-    AUTH_DIR: process.env.AUTH_DIR ||
-        path.join(process.cwd(), 'malachor-auth'),
+    // Local authentication storage.
+    // No AUTH_DIR environment variable required.
+    AUTH_FOLDER: path.resolve(
+        process.cwd(),
+        'malachor-auth'
+    ),
 
     RECONNECT_BASE: 5000,
     RECONNECT_MAX: 60000,
 
-    PAIRING_REFRESH: 50000,
-    PAIRING_RETRY_BASE: 15000,
-    PAIRING_RETRY_MAX: 60000
+    PAIRING_RETRY_BASE: 30000,
+    PAIRING_RETRY_MAX: 120000
 };
 
 const logger = pino({
@@ -57,9 +49,6 @@ let isConnected = false;
 let isRegistered = false;
 let isStarting = false;
 let isStopping = false;
-
-let pairingReady = false;
-let pairingInFlight = false;
 
 let reconnectAttempts = 0;
 let pairingAttempts = 0;
@@ -80,81 +69,40 @@ function log(message) {
 }
 
 // ============================================
-// WHATSAPP WEB VERSION DETECTOR
+// HEALTH SERVER
 // ============================================
 
-async function fetchWhatsAppWebVersion() {
-    log('Checking current WhatsApp Web version...');
+const server = http.createServer((req, res) => {
+    if (req.url === '/health') {
+        const status = {
+            service: 'MALACHOR',
+            version: '4.0.0',
+            status: isConnected
+                ? 'connected'
+                : 'disconnected',
+            authenticated: isRegistered,
+            uptime: Math.floor(process.uptime())
+        };
 
-    const response = await fetch(
-        'https://web.whatsapp.com/',
-        {
-            signal: AbortSignal.timeout(20000),
+        res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store'
+        });
 
-            headers: {
-                'User-Agent':
-                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-
-                'Accept':
-                    'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-
-                'Accept-Language':
-                    'en-US,en;q=0.9',
-
-                'Cache-Control':
-                    'no-cache',
-
-                'Pragma':
-                    'no-cache',
-
-                'Sec-Fetch-Dest':
-                    'document',
-
-                'Sec-Fetch-Mode':
-                    'navigate',
-
-                'Sec-Fetch-Site':
-                    'none',
-
-                'Sec-Fetch-User':
-                    '?1',
-
-                'Upgrade-Insecure-Requests':
-                    '1'
-            }
-        }
-    );
-
-    if (!response.ok) {
-        throw new Error(
-            `WhatsApp version request failed: HTTP ${response.status}`
-        );
+        res.end(JSON.stringify(status));
+        return;
     }
 
-    const html = await response.text();
+    res.writeHead(200, {
+        'Content-Type': 'text/plain'
+    });
 
-    const match = html.match(
-        /"client_revision"\s*:\s*(\d+)/
-    );
+    res.end('MALACHOR V4 CONNECTION ENGINE ONLINE');
+});
 
-    if (!match) {
-        throw new Error(
-            'Could not find WhatsApp client revision.'
-        );
-    }
-
-    const revision = Number(match[1]);
-
-    if (!Number.isSafeInteger(revision) || revision <= 0) {
-        throw new Error('Invalid WhatsApp client revision.');
-    }
-
-    const version = [2, 3000, revision];
-
-    log(`WhatsApp Web version detected: ${version.join('.')}`);
-
-    return version;
-}
+server.listen(CONFIG.PORT, '0.0.0.0', () => {
+    log(`Health server listening on port ${CONFIG.PORT}`);
+});
 
 // ============================================
 // TIMER MANAGEMENT
@@ -175,130 +123,113 @@ function clearReconnectTimer() {
 }
 
 // ============================================
-// HEALTH SERVER
+// PAIRING RETRY ENGINE
 // ============================================
 
-const server = http.createServer((req, res) => {
-    if (req.url === '/health') {
-        const status = {
-            service: 'MALACHOR',
-            status: isConnected ? 'connected' : 'disconnected',
-            whatsappRegistered: isRegistered,
-            pairingActive: !isRegistered && pairingReady,
-            uptime: Math.floor(process.uptime())
-        };
-
-        // Return 200 even during reconnection.
-        // Avoid unnecessary Render health-check restarts.
-
-        res.writeHead(200, {
-            'Content-Type': 'application/json'
-        });
-
-        res.end(JSON.stringify(status));
-        return;
-    }
-
-    res.writeHead(200, {
-        'Content-Type': 'text/plain'
-    });
-
-    res.end('MALACHOR CONNECTION ENGINE ONLINE');
-});
-
-server.listen(CONFIG.PORT, '0.0.0.0', () => {
-    log(`Health server listening on port ${CONFIG.PORT}`);
-});
-
-// ============================================
-// PAIRING CODE ENGINE
-// ============================================
-
-function schedulePairingRequest(delay) {
+function schedulePairingRetry(
+    activeSocket,
+    activeConnection
+) {
     clearPairingTimer();
 
     if (
         isStopping ||
         isRegistered ||
-        !pairingReady
+        socket !== activeSocket ||
+        activeConnection !== connectionId
     ) {
         return;
     }
 
+    pairingAttempts++;
+
+    const delay = Math.min(
+        CONFIG.PAIRING_RETRY_BASE *
+            Math.pow(2, pairingAttempts - 1),
+        CONFIG.PAIRING_RETRY_MAX
+    );
+
+    log(
+        `Pairing request retry scheduled in ${Math.round(delay / 1000)} seconds.`
+    );
+
     pairingTimer = setTimeout(() => {
         pairingTimer = null;
-        requestPairingCode();
+
+        requestPairingCode(
+            activeSocket,
+            activeConnection
+        );
     }, delay);
 }
 
-async function requestPairingCode() {
+// ============================================
+// PAIRING CODE ENGINE
+// ============================================
+
+async function requestPairingCode(
+    activeSocket,
+    activeConnection
+) {
     if (
         isStopping ||
         isRegistered ||
-        !pairingReady ||
-        pairingInFlight ||
-        !socket
+        socket !== activeSocket ||
+        activeConnection !== connectionId
     ) {
         return;
     }
 
     if (!CONFIG.WHATSAPP_NUMBER) {
-        log('ERROR: WHATSAPP_NUMBER is missing in Render.');
+        log('ERROR: WHATSAPP_NUMBER is missing.');
         return;
     }
 
-    const activeConnection = connectionId;
-
-    pairingInFlight = true;
+    if (activeSocket.authState.creds.registered) {
+        isRegistered = true;
+        clearPairingTimer();
+        return;
+    }
 
     try {
-        log('Requesting a fresh WhatsApp pairing code...');
+        log('Requesting WhatsApp pairing code...');
 
-        const code = await socket.requestPairingCode(
+        const code = await activeSocket.requestPairingCode(
             CONFIG.WHATSAPP_NUMBER
         );
 
         if (
             isStopping ||
             isRegistered ||
+            socket !== activeSocket ||
             activeConnection !== connectionId
         ) {
             return;
         }
 
         pairingAttempts = 0;
+        clearPairingTimer();
 
         log('========================================');
-        log('FRESH WHATSAPP PAIRING CODE');
+        log('NEW WHATSAPP PAIRING CODE');
         log(code);
         log('========================================');
 
-        log('Open WhatsApp > Linked Devices.');
-        log('Choose Link with phone number instead.');
-        log('Enter the code shown above.');
-        log('Pairing renewal is scheduled automatically.');
+        log('Open WhatsApp on your phone.');
+        log('Go to Settings > Linked Devices.');
+        log('Choose Link a Device.');
+        log('Select Link with phone number instead.');
+        log('Enter the code shown in your private logs.');
 
-        // Renew before the previous code is expected to expire.
-        schedulePairingRequest(CONFIG.PAIRING_REFRESH);
+        log('Waiting for WhatsApp authentication...');
 
     } catch (error) {
-        log(`PAIRING ERROR: ${error.message}`);
+        log(`PAIRING REQUEST FAILED: ${error.message}`);
 
-        pairingAttempts++;
-
-        const delay = Math.min(
-            CONFIG.PAIRING_RETRY_BASE * pairingAttempts,
-            CONFIG.PAIRING_RETRY_MAX
+        schedulePairingRetry(
+            activeSocket,
+            activeConnection
         );
-
-        log(
-            `Next pairing attempt in ${delay / 1000} seconds.`
-        );
-
-        schedulePairingRequest(delay);
-
-    } finally {
-        pairingInFlight = false;
     }
 }
 
@@ -306,7 +237,7 @@ async function requestPairingCode() {
 // RECONNECT ENGINE
 // ============================================
 
-function scheduleReconnect() {
+function scheduleReconnect(delayOverride = null) {
     if (
         isStopping ||
         reconnectTimer
@@ -316,13 +247,21 @@ function scheduleReconnect() {
 
     reconnectAttempts++;
 
-    const delay = Math.min(
-        CONFIG.RECONNECT_BASE * reconnectAttempts,
+    const baseDelay = Math.min(
+        CONFIG.RECONNECT_BASE *
+            Math.pow(2, reconnectAttempts - 1),
         CONFIG.RECONNECT_MAX
     );
 
+    const jitter = Math.floor(
+        Math.random() * 1500
+    );
+
+    const delay = delayOverride ??
+        (baseDelay + jitter);
+
     log(
-        `Reconnect attempt ${reconnectAttempts} scheduled in ${delay / 1000}s`
+        `Reconnect attempt ${reconnectAttempts} scheduled in ${Math.ceil(delay / 1000)} seconds.`
     );
 
     reconnectTimer = setTimeout(() => {
@@ -336,57 +275,51 @@ function scheduleReconnect() {
 // ============================================
 
 async function startWhatsApp() {
-    if (isStarting || isStopping) {
+    if (
+        isStarting ||
+        isStopping
+    ) {
         return;
     }
 
     isStarting = true;
 
-    const thisConnection = ++connectionId;
+    const activeConnection = ++connectionId;
 
     try {
-        log('Initializing MALACHOR connection engine...');
+        log('========================================');
+        log('INITIALIZING MALACHOR V4');
+        log('========================================');
 
-        await fs.mkdir(CONFIG.AUTH_DIR, {
+        await fs.mkdir(CONFIG.AUTH_FOLDER, {
             recursive: true
         });
 
         const {
             state,
             saveCreds
-        } = await useMultiFileAuthState(CONFIG.AUTH_DIR);
+        } = await useMultiFileAuthState(
+            CONFIG.AUTH_FOLDER
+        );
 
-        isRegistered = Boolean(state.creds.registered);
-
-        pairingReady = false;
-        pairingInFlight = false;
-
-        clearPairingTimer();
+        isRegistered = Boolean(
+            state.creds.registered
+        );
 
         log(
             isRegistered
                 ? 'Saved WhatsApp credentials detected.'
-                : 'No registered WhatsApp session detected.'
+                : 'Waiting for initial WhatsApp pairing.'
         );
 
-        const version = await fetchWhatsAppWebVersion();
-
-        if (isStopping || thisConnection !== connectionId) {
-            return;
-        }
-
-        socket = makeWASocket({
-            version,
-
+        // Use Baileys' bundled version defaults.
+        // Avoid manually overriding the WhatsApp version.
+        const newSocket = makeWASocket({
             auth: state,
 
             logger,
 
-            browser: Browsers?.macOS
-                ? Browsers.macOS('Google Chrome')
-                : ['Mac OS', 'Chrome', '120.0.0'],
-
-            printQRInTerminal: false,
+            browser: Browsers.macOS('Google Chrome'),
 
             markOnlineOnConnect: false,
 
@@ -397,10 +330,13 @@ async function startWhatsApp() {
             defaultQueryTimeoutMs: 60000
         });
 
-        const currentSocket = socket;
+        socket = newSocket;
 
-        // Save authentication updates.
-        currentSocket.ev.on(
+        // ========================================
+        // SAVE AUTHENTICATION
+        // ========================================
+
+        newSocket.ev.on(
             'creds.update',
             async () => {
                 try {
@@ -412,25 +348,30 @@ async function startWhatsApp() {
 
                     if (isRegistered) {
                         clearPairingTimer();
-                        pairingReady = false;
 
-                        log('WhatsApp registration confirmed.');
-                        log('Pairing requests permanently stopped.');
+                        log('WhatsApp credentials saved.');
+                        log('Pairing engine disabled.');
                     }
 
                 } catch (error) {
-                    log(`CREDENTIAL SAVE ERROR: ${error.message}`);
+                    log(
+                        `CREDENTIAL SAVE ERROR: ${error.message}`
+                    );
                 }
             }
         );
 
-        // Monitor connection events.
-        currentSocket.ev.on(
+        // ========================================
+        // CONNECTION EVENTS
+        // ========================================
+
+        newSocket.ev.on(
             'connection.update',
             async (update) => {
                 if (
                     isStopping ||
-                    thisConnection !== connectionId
+                    activeConnection !== connectionId ||
+                    socket !== newSocket
                 ) {
                     return;
                 }
@@ -441,59 +382,62 @@ async function startWhatsApp() {
                     lastDisconnect
                 } = update;
 
-                // WhatsApp is ready for pairing.
+                // --------------------------------
+                // PAIRING INTERFACE READY
+                // --------------------------------
+
                 if (qr && !isRegistered) {
-                    pairingReady = true;
+                    log('WhatsApp pairing interface ready.');
 
-                    log('WhatsApp pairing interface is ready.');
-
-                    if (!pairingTimer && !pairingInFlight) {
-                        requestPairingCode();
-                    }
+                    await requestPairingCode(
+                        newSocket,
+                        activeConnection
+                    );
                 }
 
-                // Successful login.
+                // --------------------------------
+                // SUCCESSFUL CONNECTION
+                // --------------------------------
+
                 if (connection === 'open') {
                     isConnected = true;
                     isRegistered = true;
 
-                    pairingReady = false;
-                    pairingInFlight = false;
-
-                    pairingAttempts = 0;
                     reconnectAttempts = 0;
+                    pairingAttempts = 0;
 
                     clearPairingTimer();
                     clearReconnectTimer();
 
                     log('========================================');
                     log('WHATSAPP CONNECTED SUCCESSFULLY');
-                    log('MALACHOR IS ONLINE');
+                    log('MALACHOR V4 IS ONLINE');
                     log('========================================');
 
-                    log('Authentication saved.');
-                    log('Pairing engine disabled.');
+                    log('Authentication confirmed.');
+                    log('Credentials saved locally.');
+                    log('Pairing requests stopped.');
                     log('Connection monitoring active.');
                 }
 
-                // Connection closed.
+                // --------------------------------
+                // CONNECTION CLOSED
+                // --------------------------------
+
                 if (connection === 'close') {
                     isConnected = false;
-
-                    pairingReady = false;
-                    pairingInFlight = false;
 
                     clearPairingTimer();
 
                     const error = lastDisconnect?.error;
 
                     const statusCode =
-                        error?.output?.statusCode ||
-                        error?.statusCode ||
+                        error?.output?.statusCode ??
+                        error?.statusCode ??
                         'UNKNOWN';
 
                     const reason =
-                        error?.message ||
+                        error?.message ??
                         'Unknown connection failure';
 
                     log('========================================');
@@ -502,25 +446,47 @@ async function startWhatsApp() {
                     log(`DISCONNECT REASON: ${reason}`);
                     log('========================================');
 
-                    if (socket === currentSocket) {
+                    if (socket === newSocket) {
                         socket = null;
                     }
 
-                    // Logged out means saved credentials are no longer valid.
+                    // Logged out: remove invalid local credentials.
                     if (
                         statusCode === DisconnectReason.loggedOut
                     ) {
                         isRegistered = false;
 
-                        log('WhatsApp logged out.');
-                        log('Manual relinking is required.');
+                        log('WhatsApp session logged out.');
+                        log('Removing invalid local credentials.');
 
+                        try {
+                            await fs.rm(
+                                CONFIG.AUTH_FOLDER,
+                                {
+                                    recursive: true,
+                                    force: true
+                                }
+                            );
+                        } catch (removeError) {
+                            log(
+                                `AUTH CLEANUP ERROR: ${removeError.message}`
+                            );
+                        }
+
+                        scheduleReconnect(5000);
                         return;
                     }
 
-                    // Reconnect using saved credentials.
-                    // If not registered, pairing can start again
-                    // when the new socket becomes ready.
+                    // Restart required after pairing or login.
+                    if (
+                        statusCode === DisconnectReason.restartRequired
+                    ) {
+                        log('WhatsApp requested a socket restart.');
+
+                        scheduleReconnect(1500);
+                        return;
+                    }
+
                     scheduleReconnect();
                 }
             }
@@ -549,7 +515,7 @@ async function shutdown(signal) {
 
     isStopping = true;
 
-    log(`${signal} received. Shutting down MALACHOR...`);
+    log(`${signal} received. Shutting down MALACHOR V4.`);
 
     clearPairingTimer();
     clearReconnectTimer();
@@ -564,12 +530,11 @@ async function shutdown(signal) {
 
         server.close(() => {
             log('Health server closed.');
-            process.exit(0);
         });
 
         setTimeout(() => {
             process.exit(0);
-        }, 5000).unref();
+        }, 3000).unref();
 
     } catch (error) {
         log(`SHUTDOWN ERROR: ${error.message}`);
@@ -581,24 +546,40 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
 // ============================================
+// ERROR MONITORING
+// ============================================
+
+process.on('unhandledRejection', (error) => {
+    log(
+        `UNHANDLED PROMISE REJECTION: ${error?.message || error}`
+    );
+});
+
+process.on('uncaughtException', (error) => {
+    log(`UNCAUGHT EXCEPTION: ${error.message}`);
+
+    process.exit(1);
+});
+
+// ============================================
 // MALACHOR BOOT SEQUENCE
 // ============================================
 
-if (!makeWASocket) {
+if (!CONFIG.WHATSAPP_NUMBER) {
     throw new Error(
-        'Baileys socket function could not be loaded.'
+        'Set WHATSAPP_NUMBER in Render Environment Variables.'
     );
 }
 
-if (!useMultiFileAuthState) {
+if (!/^[0-9]{8,15}$/.test(CONFIG.WHATSAPP_NUMBER)) {
     throw new Error(
-        'Baileys authentication function could not be loaded.'
+        'WHATSAPP_NUMBER must contain 8 to 15 digits, including country code.'
     );
 }
 
-log('========================================');
-log('MALACHOR V3');
-log('CONNECTION ENGINE INITIALIZED');
-log('========================================');
+log('============================================');
+log('MALACHOR V4');
+log('ADVANCED WHATSAPP CONNECTION ENGINE');
+log('============================================');
 
 startWhatsApp();
